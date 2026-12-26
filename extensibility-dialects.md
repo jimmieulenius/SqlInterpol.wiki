@@ -20,7 +20,10 @@ using SqlInterpol.Dialects;
 // Inherit SqlDialectBase for ANSI-compatible defaults, or a built-in dialect for
 // closer behaviour. [SqlDialectAttribute] is required by the AOT source generator to
 // extract quoting rules at build time without executing runtime code.
-[SqlDialect(OpenQuote = "\"", CloseQuote = "\"")]
+[SqlDialect(
+    OpenQuote = "\"",
+    CloseQuote = "\"",
+    SupportedFeatures = [SqlFeature.Returning])]
 public class LegacyDatabaseDialect : SqlDialectBase
 {
     public override SqlDialectKind Kind => SqlDialectKind.Custom;
@@ -49,7 +52,7 @@ public class LegacyDatabaseExtension : ISqlExtension
 
 ### `SqlFeature` — Declaring Dialect Capabilities
 
-The `SqlFeature` enum defines all optional SQL features the engine knows about. Set `SupportedFeatures` on your dialect to control which features are available and which throw a `SqlDialectException` (or raise a `SQLIA05` analyzer error at build time).
+The `SqlFeature` enum defines all optional SQL features the engine knows about. Set `SupportedFeatures` on your dialect class to enforce runtime `SqlDialectException` checks, and mirror the same flags in `[SqlDialect(SupportedFeatures = [...])]` so `SQLIA05` catches unsupported features at build time.
 
 | Value | Description |
 | :--- | :--- |
@@ -57,13 +60,17 @@ The `SqlFeature` enum defines all optional SQL features the engine knows about. 
 | `ForShare` | `FOR SHARE` row-level shared lock |
 | `Returning` | `RETURNING` / `OUTPUT` clause on DML |
 | `OnConflict` | `ON CONFLICT DO UPDATE` upsert syntax |
-| `SelectInto` | `SELECT ... INTO #table` table creation |
+| `SelectInto` | `SELECT ... INTO TargetTable` table creation |
 | `MultiTableDelete` | `DELETE ... USING` / `DELETE ... FROM` joins |
 | `MultiTableUpdate` | `UPDATE ... FROM` / `UPDATE ... JOIN` |
 | `DeleteAs` | `DELETE alias FROM target AS alias ...` |
 | `UpdateAs` | `UPDATE target AS alias SET ...` |
 | `UpdatableInlineViews` | `UPDATE (SELECT ...) AS alias SET ...` natively |
+| `UpdatableCtes` | `WITH cte AS (SELECT ...) UPDATE cte SET ...` |
 | `CreateTableAsSelect` | `CREATE TABLE ... AS SELECT ...` fallback |
+| `Intersect` | `INTERSECT` set operator |
+| `Except` | `EXCEPT` (or Oracle `MINUS`) set operator |
+| `TrailingStatementSemicolon` | Terminates statements with a trailing `;` when required |
 
 ## How to Use Your Custom Dialect
 
@@ -88,10 +95,10 @@ When creating a builder against the custom dialect, pass it explicitly:
 
 ```csharp
 // Anywhere a builder is needed:
-using var db = new SqlBuilder(new LegacyDatabaseDialect(), options);
+var db = new SqlBuilder(new LegacyDatabaseDialect(), options);
 
 // Or via the generic factory shorthand:
-using var db = SqlBuilder.Dialect<LegacyDatabaseDialect>();
+var db = SqlBuilder.Dialect<LegacyDatabaseDialect>();
 ```
 
 ## Global Auto-Registration (`SqlExtensionRegistry`)

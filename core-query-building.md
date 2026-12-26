@@ -55,16 +55,92 @@ var db = new SqlBuilder(new PostgreSqlDialect(), options);
     ```csharp
     var template = db.Template($"SELECT * FROM {p} WHERE {p.Id} = {Sql.Arg("Id")}");
     ```
-*   **`Build(...)`**: Compiles all accumulated segments into a `SqlQueryResult` containing the final dialect-rendered SQL string and a dictionary of extracted parameters.
+*   **`Build(...)`**: Compiles all accumulated segments into a `SqlQueryResult` containing the final dialect-rendered SQL string and a zero-allocation `SqlQueryParameterCollection` of typed `SqlQueryParameter` descriptors.
     ```csharp
     var result = db.Build();
-    // result.Sql -> "SELECT * FROM \"Products\" WHERE \"Id\" = $1"
-    // result.Parameters -> { ["$1"] = 42 }
+    // result.Sql -> "SELECT * FROM \"Products\" WHERE \"Id\" = @p0"
+    // result.Parameters[0] -> Name: "@p0", Value: 42, ClrType: typeof(int)
     ```
 *   **`Clear()`**: Wipes all accumulated segments and resets the internal parameter state so the builder can be reused for a new query.
     ```csharp
     db.Clear();
     ```
+
+---
+
+## Typed Parameter Helpers (`Parameter`, `ParameterOut`, `ParameterInOut`)
+
+Plain interpolated values (`{orderId}`, `{minPrice}`) are parameterized automatically. When you need explicit ADO.NET facets (`DbType`, `Size`, `Precision`, `Scale`) or stored procedure `OUTPUT` / `INOUT` parameters, use the `SqlBuilder` parameter helpers:
+
+```csharp
+using System.Data;
+
+var db = SqlBuilder.SqlServer();
+
+// Input override (stack-only readonly struct, zero wrapper boxing; safe to reuse)
+var skuParam = db.Parameter("SKU-01", DbType.AnsiString, size: 32);
+
+// Single-binding Output and InputOutput handles
+var statusOut    = db.ParameterOut<string>(size: 50);
+var runningTotal = db.ParameterInOut(100.00m, precision: 18, scale: 2);
+
+var query = db.Append($"CALL process_order({skuParam}, {statusOut}, {runningTotal})").Build();
+
+// After execution via Dapper, EF Core, or ADO.NET:
+string? finalStatus = statusOut.Value;
+decimal updatedTotal = runningTotal.Value;
+```
+
+- **Optional Facets:** `dbType`, `size`, `precision`, and `scale` all default to `null`. SQL Server requires explicit `size` on `string`/`byte[]` outputs (`size: -1` for `MAX`) and explicit `precision`/`scale` on `decimal` outputs.
+- **Compile-Time Reuse Protection (`SQLIA08`):** Each `SqlQueryOutputParameter<T>` binds to a single query hole. Reusing an output handle across holes, queries, loops, or templates triggers `SQLIA08` at compile time (and `InvalidOperationException` at runtime across helper methods), while transient retries of an already-built `SqlQueryResult` remain safe.
+
+---
+
+## Render Modifiers & Context-Aware `AS` Projections
+
+### Format Specifiers & Fluent Modifiers
+
+When a SQL clause requires a specific identifier form (for example, an unqualified column name in an `UPDATE ... SET` clause or an explicit alias), use either a format specifier or its IntelliSense-discoverable extension method:
+
+| Format Specifier | Fluent Method | Rendered Output | Typical Use |
+| :--- | :--- | :--- | :--- |
+| `{p.Price:col}` | `{p.Price.AsColumn()}` | `"Price"` *(unqualified physical column)* | `UPDATE ... SET` targets, `INSERT` column lists |
+| `{p:base}` | `{p.AsBase()}` | `"Products"` *(base table/column name)* | Unaliased table/column references |
+| `{p.Name:alias}` | `{p.Name.AsAlias()}` | `"Name"` *(CLR property or table alias)* | Column aliases, `ORDER BY` output aliases |
+| `{p:decl}` | `{p.AsDeclaration()}` | `"dbo"."Products" AS "p"` | Explicit `FROM` / `JOIN` table declarations |
+
+```csharp
+var db = SqlBuilder.PostgreSql();
+db.Entity<Product>(out var p);
+
+var update = db.Append($"""
+    UPDATE {p}
+    SET {p.Price:col} = {newPrice}
+    WHERE {p.Id} = {id}
+    """).Build();
+```
+
+### Type-Safe `AS` Projection Aliasing
+
+When an interpolated property immediately follows the SQL `AS` keyword, `SqlInterpol` automatically switches that hole to `AliasOnly` mode and emits the quoted **CLR property name** (not a table-qualified physical column name):
+
+```csharp
+var db = SqlBuilder.PostgreSql();
+db.Entity<Product>(out var p)
+  .Entity<OrderSummaryDto>(out var dto);
+
+// [SqlColumn("PROD_NAME")] on Product.Name:
+// -> SELECT "Products"."Id" AS "OrderId", "Products"."PROD_NAME" AS "Name", "Products"."PROD_NAME" AS "CustomerName"
+var query = db.Append($"""
+    SELECT
+        {p.Id} AS {dto.OrderId},
+        {p.Name} AS {p.Name},
+        {p.Name} AS {dto.CustomerName}
+    FROM {p}
+    """).Build();
+```
+
+This keeps column aliases refactoring-safe across Dapper, EF Core `SqlQuery<T>`, and trimmed Native AOT deployments without relying on reflection-based column mappers.
 
 ---
 
@@ -159,7 +235,7 @@ db.Append($"""
 Window functions are fully supported using standard SQL syntax. Columns referenced inside the `OVER` clause are interpolated normally and are dialect-quoted at render time.
 
 ```csharp
-using var db = SqlBuilder.PostgreSql();
+var db = SqlBuilder.PostgreSql();
 db.Entity<Product>(out var p);
 
 var result = db.Append($"""
@@ -191,7 +267,7 @@ FROM "Products"
 Use the standard `WITH` keyword. CTE aliases are treated as literal SQL text and are not quoted by the entity system.
 
 ```csharp
-using var db = SqlBuilder.PostgreSql();
+var db = SqlBuilder.PostgreSql();
 db.Entity<Order>(out var o);
 db.Entity<OrderLine>(out var ol);
 
@@ -212,7 +288,7 @@ var result = db.Append($"""
 WITH recent AS (
     SELECT "Orders"."Id", "Orders"."CustomerId"
     FROM "Orders"
-    WHERE "Orders"."CreatedAt" >= $1
+    WHERE "Orders"."CreatedAt" >= @p0
 )
 SELECT recent."Id", "OrderLines"."ProductId"
 FROM recent

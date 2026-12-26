@@ -2,7 +2,7 @@
 
 Because `SqlInterpol` separates query building from database execution, you can unit test your dynamic SQL generation entirely offline without requiring a live database or complex `IDbConnection` mocks.
 
-You can choose between writing standard, single-dialect unit tests or utilizing the advanced specification-driven framework for multi-database compatibility.
+You can write fast offline unit tests, share multi-dialect test contracts with the specification-driven generator, and execute those same `SqlTestCase` definitions end-to-end against live database connections.
 
 ---
 
@@ -25,8 +25,12 @@ dotnet add package SqlInterpol.Testing.Xunit
 `SqlTestCase` has two constructors:
 
 ```csharp
-// Happy-path: expected SQL and optional parameters
-new SqlTestCase(string[] expectedSql, object?[]? expectedParameters = null, string? id = null)
+// Happy-path: expected SQL, optional parameters, and optional E2E result expectations
+new SqlTestCase(
+    string[] expectedSql,
+    object?[]? expectedParameters = null,
+    SqlTestDbData? expectedData = null,
+    string? id = null)
 
 // Exception-path: expected throw
 new SqlTestCase(Type expectedExceptionType, string? expectedExceptionMessage = null, string? id = null)
@@ -35,6 +39,7 @@ new SqlTestCase(Type expectedExceptionType, string? expectedExceptionMessage = n
 **Basic SQL assertion:**
 
 ```csharp
+using SqlInterpol;
 using SqlInterpol.Testing.Xunit;
 using Xunit;
 
@@ -46,15 +51,15 @@ public class OrderQueryTests
         var testCase = new SqlTestCase(
             expectedSql: [
                 """
-                SELECT "o"."Id"
-                FROM "Orders" AS "o"
-                WHERE "o"."order_status" = $1
+                SELECT "Orders"."Id"
+                FROM "Orders"
+                WHERE "Orders"."order_status" = @p0
                 """
             ],
             expectedParameters: ["Active"]
         );
 
-        using var db = SqlBuilder.PostgreSql();
+        var db = SqlBuilder.PostgreSql();
 
         testCase.Act(() =>
         {
@@ -76,18 +81,20 @@ public class OrderQueryTests
 
 ```csharp
 [Fact]
-public void Upsert_OnMySql_ThrowsWhenUnsupported()
+public void Returning_OnMySql_ThrowsWhenUnsupported()
 {
     var testCase = new SqlTestCase(
         expectedExceptionType: typeof(SqlDialectException)
     );
 
-    using var db = SqlBuilder.MySql();
+    var db = SqlBuilder.MySql();
 
     testCase.Act(() =>
     {
         db.Entity<OrderModel>(out var o);
-        return db.Append($"SELECT {o.Id} FROM {o} RETURNING {o.Id}").Build();
+#pragma warning disable SQLIA05 // Suppress compile-time check to verify runtime SqlDialectException
+        return db.Append($"INSERT INTO {o} ({o.Status}) VALUES ({"Active"}) RETURNING {o.Id}").Build();
+#pragma warning restore SQLIA05
     });
 
     testCase.Assert();
@@ -116,7 +123,7 @@ testCase.Act(() =>
 SqlAssert.MatchesSql(expectedSql, result.Sql);
 
 // Asserts equal length and sequence; treats null and DBNull as identical
-SqlAssert.MatchesParameters(expectedParams, result.Parameters.Values.ToArray());
+SqlAssert.MatchesParameters(expectedParams, result.Parameters.Select(p => p.Value).ToArray());
 ```
 
 ---
@@ -146,7 +153,7 @@ The attribute is injected automatically by the package's MSBuild targets when yo
 These extension methods expose the builder's internal state under `[InternalsVisibleTo]`, enabling white-box testing of custom preprocessor rules and rewriters without making internals globally public.
 
 ```csharp
-using var db = SqlBuilder.PostgreSql();
+var db = SqlBuilder.PostgreSql();
 db.Entity<Product>(out var p);
 db.Append($"SELECT {p.Id} FROM {p} WHERE {p.Price} > {50m}");
 
@@ -171,14 +178,15 @@ db.InspectScopedVariables(vars =>
 `MockDialect` (in `SqlInterpol.Testing.Xunit.Dialects`) is a fully-featured test dialect that supports **all** `SqlFeature` values and uses standard double-quote identifiers with `@p` parameters. Use it when you want to test query structure without asserting dialect-specific quoting or transpilation:
 
 ```csharp
+using SqlInterpol;
 using SqlInterpol.Testing.Xunit.Dialects;
 
-using var db = new SqlBuilder(new MockDialect());
+var db = new SqlBuilder(new MockDialect());
 db.Entity<Product>(out var p);
 
 var result = db.Append($"""
-    SELECT {p.Id} FROM {p}
-    ON CONFLICT {p.Id} DO UPDATE SET {p.Name} = {"New"}
+    INSERT INTO {p} ({p.Id}, {p.Name}) VALUES ({1}, {"New"})
+    ON CONFLICT {p.Id} DO UPDATE SET {p.Name} = {"Updated"}
     """).Build();
 
 // MockDialect never throws SqlDialectException — safe to assert structure only
@@ -236,6 +244,7 @@ public interface ISelectAsTestSuite : ISqlTestSuiteBase
 Decorate an abstract partial class with `[SqlTestSuite]` and write tests with `[SqlTest]`. The source generator wires up `[Theory]` and `[MemberData]` in the emitted partial.
 
 ```csharp
+using SqlInterpol;
 using SqlInterpol.Configuration;
 using SqlInterpol.Testing.Specifications;
 using SqlInterpol.Testing.Xunit;
@@ -275,6 +284,7 @@ public abstract partial class SelectAsTestSuite
 Implement the interface for each dialect as a `partial` class. Supply the exact expected SQL and parameters for that dialect. The source generator merges the generated execution code directly into this partial class.
 
 ```csharp
+using SqlInterpol;
 using SqlInterpol.Configuration;
 using SqlInterpol.Testing.Specifications;
 using SqlInterpol.Testing.Xunit;
@@ -292,7 +302,7 @@ public partial class PostgreSqlSelectAsTestSuite : ISelectAsTestSuite
             expectedSql: [
                 """
                 SELECT
-                    "Products"."Id" AS ProductId
+                    "Products"."Id" AS "ProductId"
                 FROM "Products"
                 """
             ]
@@ -301,7 +311,13 @@ public partial class PostgreSqlSelectAsTestSuite : ISelectAsTestSuite
 
     public static TheoryData<SqlTestCase> RawColumnAsProjectionData => [
         new SqlTestCase(
-            expectedSql: ["""SELECT "Products"."Id" FROM "Products\""""]
+            expectedSql: [
+                """
+                SELECT
+                    "Products"."Id" AS "ProductId"
+                FROM "Products"
+                """
+            ]
         )
     ];
 }
@@ -319,6 +335,8 @@ namespace MyApp.Tests.Dialects.PostgreSql;
 
 public partial class PostgreSqlSelectAsTestSuite
 {
+    protected virtual void ConfigureE2E(SqlTestCase testCase, string testName) { }
+
     [SqlTable("Products")]
     public class Product
     {
@@ -331,6 +349,7 @@ public partial class PostgreSqlSelectAsTestSuite
     [MemberData(nameof(ProjectionAsLiteralData))]
     public void SelectAs_LiteralProjection(SqlTestCase testCase)
     {
+        ConfigureE2E(testCase, nameof(SelectAs_LiteralProjection));
         var db = CreateBuilder();
 
         testCase.Act(() =>
@@ -344,6 +363,188 @@ public partial class PostgreSqlSelectAsTestSuite
         });
 
         testCase.Assert();
+    }
+}
+```
+
+---
+
+## End-to-End (E2E) Database Testing
+
+`SqlTestCase` includes a built-in live execution bridge so the same test case can validate both offline SQL generation and live database execution (column names, row counts, returned or mutated rows, and `OUTPUT` parameters).
+
+### How the E2E Execution Bridge Works
+
+When `SqlTestCase.CurrentConnection.Value` (`AsyncLocal<IDbConnection?>`) is `null`, `testCase.Act(...)` and `testCase.Assert()` run strictly in memory. When an open `IDbConnection` is assigned before `Act(...)`:
+
+1. **Command Binding & Execution:** `Act(...)` builds the `SqlQueryResult`, binds all `SqlQueryParameter` descriptors onto a `DbCommand` (preserving `DbType`, `Direction`, `Size`, `Precision`, and `Scale`), and executes the statement against the active connection.
+2. **Post-Mutation Verification (`VerifySql`):** If `SqlTestCase.CurrentVerifySql.Value` or `testCase.ExpectedData?.VerifySql` is provided, `Act(...)` executes the DML statement via `ExecuteNonQuery()`, captures `Output` / `InputOutput` parameter values, and runs the `VerifySql` query to inspect the resulting database rows.
+3. **Result-Set Validation (`testCase.Assert.Data()`):** The `testCase.Assert()` extension method (`SqlTestCaseExtensions.Assert`) delegates to `testCase.Assert.Sql()`, `testCase.Assert.Parameters()`, and `testCase.Assert.Data()` on the `SqlTestCase.Assert` property (`SqlTestCaseAssert`). When `ExpectedData` is populated alongside an active connection, `testCase.Assert.Data()` validates the live database response.
+
+### `SqlTestDbData` Properties
+
+| Property | Type | Purpose |
+| :--- | :--- | :--- |
+| `Columns` | `string[]?` | Expected column names in order (compared case-insensitively across database providers) |
+| `RowCount` | `int?` | Expected number of rows returned by a query or affected/verified during execution |
+| `Data` | `IEnumerable<object>?` | Expected rows; serialized to JSON honoring `[SqlColumn]` and `[SqlIgnore]` attributes and normalized across dialect boolean (`0`/`1` vs. `true`/`false`) and temporal representations |
+| `VerifySql` | `string?` | Optional SQL query executed after an `INSERT`, `UPDATE`, or `DELETE` to fetch and verify mutated rows |
+| `OutputParameters` | `object?[]?` | Expected post-execution values for non-input (`Output`, `InputOutput`, `ReturnValue`) parameters in declaration order |
+
+---
+
+### Standalone E2E Test (In-Memory SQLite)
+
+Assign `SqlTestCase.CurrentConnection.Value` inside a `try` / `finally` block (or xUnit fixture lifecycle) so the `AsyncLocal` connection does not leak into offline unit tests:
+
+```csharp
+using Microsoft.Data.Sqlite;
+using SqlInterpol;
+using SqlInterpol.Schema;
+using SqlInterpol.Testing.Xunit;
+using Xunit;
+
+public class ProductSqliteE2ETests
+{
+    [SqlTable("Products")]
+    public class Product
+    {
+        public int Id { get; set; }
+
+        [SqlColumn("PROD_NAME")]
+        public string Name { get; set; } = "";
+
+        public decimal Price { get; set; }
+    }
+
+    [Fact]
+    public void Select_FilteredProducts_ExecutesAgainstInMemorySqlite()
+    {
+        using var connection = new SqliteConnection("Data Source=:memory:");
+        connection.Open();
+
+        using (var seed = connection.CreateCommand())
+        {
+            seed.CommandText = """
+                CREATE TABLE "Products" ("Id" INTEGER PRIMARY KEY, "PROD_NAME" TEXT NOT NULL, "Price" NUMERIC NOT NULL);
+                INSERT INTO "Products" ("Id", "PROD_NAME", "Price") VALUES (1, 'Keyboard', 120.00), (2, 'Cable', 15.00);
+                """;
+            seed.ExecuteNonQuery();
+        }
+
+        var testCase = new SqlTestCase(
+            expectedSql: [
+                """
+                SELECT "Products"."Id", "Products"."PROD_NAME", "Products"."Price"
+                FROM "Products"
+                WHERE "Products"."Price" >= @p1
+                """
+            ],
+            expectedParameters: [50.00m],
+            expectedData: new SqlTestDbData
+            {
+                Columns = ["Id", "PROD_NAME", "Price"],
+                RowCount = 1,
+                Data = [new Product { Id = 1, Name = "Keyboard", Price = 120.00m }]
+            }
+        );
+
+        SqlTestCase.CurrentConnection.Value = connection;
+        try
+        {
+            var db = SqlBuilder.SqLite();
+
+            testCase.Act(() =>
+            {
+                db.Entity<Product>(out var p);
+                return db.Append($"""
+                    SELECT {p.Id}, {p.Name}, {p.Price}
+                    FROM {p}
+                    WHERE {p.Price} >= {50.00m}
+                    """).Build();
+            });
+
+            // Validates SQL snapshot, parameter values, column names, row count, and live row data
+            testCase.Assert();
+        }
+        finally
+        {
+            SqlTestCase.CurrentConnection.Value = null;
+        }
+    }
+}
+```
+
+---
+
+### Reusing Specification Suites for Live E2E (`ConfigureE2E`)
+
+Every class generated by `SqlInterpol.Testing.Generators` emits a `protected virtual void ConfigureE2E(SqlTestCase testCase, string testName)` hook and invokes it at the start of each generated `[Theory]` method.
+
+By declaring your dialect suite as an `abstract partial` base class, you can share one specification implementation across offline unit-test projects and live E2E database projects:
+
+```csharp
+using SqlInterpol;
+using SqlInterpol.Configuration;
+using SqlInterpol.Testing.Xunit;
+using Xunit;
+
+// 1. Shared base class: defines expected SQL & parameters once
+public abstract partial class PostgreSqlSelectAsTestSuiteBase : ISelectAsTestSuite
+{
+    public virtual SqlBuilder CreateBuilder(SqlInterpolOptions? options = null)
+        => SqlBuilder.PostgreSql(options);
+
+    public static TheoryData<SqlTestCase> ProjectionAsLiteralData => [
+        new SqlTestCase([
+            """
+            SELECT
+                "Products"."Id" AS "ProductId"
+            FROM "Products"
+            """
+        ])
+    ];
+
+    public static TheoryData<SqlTestCase> RawColumnAsProjectionData => [
+        new SqlTestCase([
+            """
+            SELECT
+                "Products"."Id" AS "ProductId"
+            FROM "Products"
+            """
+        ])
+    ];
+}
+
+// 2. Offline Unit/AOT Test Project: runs in-memory with zero database dependencies
+public sealed class PostgreSqlSelectAsUnitTests : PostgreSqlSelectAsTestSuiteBase;
+
+// 3. Live E2E Test Project: seeds the database and attaches ExpectedData per test
+[Collection("PostgreSql E2E")]
+public sealed class PostgreSqlSelectAsE2ETests(MyPostgresFixture fixture)
+    : PostgreSqlSelectAsTestSuiteBase, IDisposable
+{
+    protected override void ConfigureE2E(SqlTestCase testCase, string testName)
+    {
+        fixture.ResetAndSeedProducts();
+        SqlTestCase.CurrentConnection.Value = fixture.Connection;
+
+        testCase.ExpectedData = testName switch
+        {
+            nameof(SelectAs_LiteralProjection) => new SqlTestDbData
+            {
+                Columns = ["ProductId"],
+                RowCount = 2,
+                Data = [new { ProductId = 1 }, new { ProductId = 2 }]
+            },
+            _ => null
+        };
+    }
+
+    public void Dispose()
+    {
+        SqlTestCase.CurrentConnection.Value = null;
+        SqlTestCase.CurrentVerifySql.Value = null;
     }
 }
 ```

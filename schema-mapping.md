@@ -90,8 +90,8 @@ Apply these directly to your C# models to govern how the builder resolves physic
 
 | Attribute | Target | Description | Example |
 | :--- | :--- | :--- | :--- |
-| `[SqlTable("name", "schema")]` | Class | Maps the class to a specific database table. | `[SqlTable("products", Schema = "catalog")]` |
-| `[SqlView("name", "schema")]` | Class | Maps the class to a specific database view. | `[SqlView("v_active_orders")]` |
+| `[SqlTable("name", "schema")]` | Class | Maps the class to a specific database table (optional schema). | `[SqlTable("products", "catalog")]` |
+| `[SqlView("name", "schema")]` | Class | Maps the class to a specific database view (optional schema). | `[SqlView("v_active_orders", "analytics")]` |
 | `[SqlColumn("name")]` | Property | Overrides the physical column name for a specific property. | `[SqlColumn("product_name")]` |
 | `[SqlEnumFormat(SqlEnumFormat)]` | Property | Overrides the global enum formatting rule (String vs Integer) for a specific property. | `[SqlEnumFormat(SqlEnumFormat.String)]` |
 | `[SqlIgnore]` | Property | Instructs the mapper and expansion macros to completely ignore the property. | `[SqlIgnore]` |
@@ -121,7 +121,7 @@ namespace MyApp.Domain;
 
 public enum OrderStatus { Pending = 0, Processing = 1, Completed = 2 }
 
-[SqlTable("orders", Schema = "sales")]
+[SqlTable("orders", "sales")]
 public class Order
 {
     [SqlColumn("order_id")]
@@ -151,7 +151,7 @@ public class Order
 To query database views, decorate your model with `[SqlView]`:
 
 ```csharp
-[SqlView("v_order_summaries", Schema = "analytics")]
+[SqlView("v_order_summaries", "analytics")]
 public class OrderSummaryView
 {
     [SqlColumn("order_id")]
@@ -198,7 +198,7 @@ Entities are bound inside query builders using the `db.Entity<T>(out var alias)`
 
 When interpolating an entity proxy (such as `p`), you can append format specifiers (or use the equivalent inline render modifiers like `.AsBase()`):
 
-*   `{p}`: In a `SELECT` clause, expands to **all mapped entity columns** (`p."Id", p."Name"`). In a `FROM` clause, expands to the complete table reference and its bound alias.
+*   `{p}`: In a `SELECT` clause, expands to **all mapped entity columns** (`"p"."Id", "p"."Name"`). In a `FROM` clause, expands to the complete table reference and its bound alias.
 *   `{p:base}`: Renders **only the base table name**, including any `[SqlTable]` schema qualification (e.g., `"sales"."products"`).
 *   `{p:alias}`: Renders **only the alias identifier**.
 
@@ -217,8 +217,8 @@ var query = db.Append($"""
 
 *   **PostgreSQL:**
     ```sql
-    SELECT prod."Id", prod."Name", prod."Price"
-    FROM "Products" AS prod
+    SELECT "prod"."Id", "prod"."Name", "prod"."Price"
+    FROM "Products" AS "prod"
     ```
 *   **SQL Server:**
     ```sql
@@ -241,8 +241,8 @@ var query = db.Append($"""
 
 *   **PostgreSQL:**
     ```sql
-    SELECT prod."Id"
-    FROM "Products" AS prod
+    SELECT "prod"."Id"
+    FROM "Products" AS "prod"
     ```
 *   **SQL Server:**
     ```sql
@@ -265,8 +265,8 @@ var query = db.Append($"""
 
 *   **PostgreSQL:**
     ```sql
-    SELECT line_item."OrderId"
-    FROM ORDER_LINES AS line_item
+    SELECT "line_item"."OrderId"
+    FROM ORDER_LINES AS "line_item"
     ```
 *   **SQL Server:**
     ```sql
@@ -276,12 +276,12 @@ var query = db.Append($"""
 
 ### 4. Auto-Aliasing via `EntityAutoAliasing`
 
-When `EntityAutoAliasing` is enabled in `SqlInterpolOptions`, the C# variable name used in `out var` (e.g., `prod`) is automatically captured via `[CallerArgumentExpression]` and used as the SQL alias. 
+When `EntityAutoAliasing` is enabled in `SqlInterpolOptions`, the C# variable name used in `out var` (e.g., `prod`) is automatically captured via `[CallerArgumentExpression]` and used as the SQL alias.
 
 When auto-aliasing resolves the name, it automatically injects the `AS` keyword into the `FROM` clause if the underlying dialect permits it.
 
 ```csharp
-db.Context.Options.EntityAutoAliasing = true;
+var db = SqlBuilder.PostgreSql(new SqlInterpolOptions { EntityAutoAliasing = true });
 
 db.Entity<Product>(out var prod);
 
@@ -293,8 +293,8 @@ var query = db.Append($"""
 
 *   **PostgreSQL:**
     ```sql
-    SELECT prod."Id"
-    FROM "Products" AS prod
+    SELECT "prod"."Id"
+    FROM "Products" AS "prod"
     ```
 *   **SQL Server:**
     ```sql
@@ -379,7 +379,7 @@ var result = db.Append($"""
 ```sql
 SELECT "products_archive"."Id", "products_archive"."prod_name"
 FROM "history"."products_archive"
-WHERE "products_archive"."Price" < $1
+WHERE "products_archive"."Price" < @p0
 ```
 
 The `alias` parameter can be combined with name/schema overrides:
@@ -415,19 +415,22 @@ db.AppendLine($"ORDER BY {p.OrderBy("Price", SqlOrderDirection.Descending)}");
 
 ## `[SqlQueryAttribute]` — Subquery Helper Methods
 
-Apply `[SqlQuery]` to a `static` method that returns `ISqlQuery<T>`. This signals the Roslyn analyzer that the method builds a correlated subquery and should be held to the same safety constraints (like strict parameterization) as standard inline query construction.
+Apply `[SqlQuery]` to a `static` method inside a `static partial` class that accepts `SqlBuilder` as its first parameter (without `this`) and returns `ISqlQuery<T>`. The `SqlQueryGenerator` source generator emits the corresponding public extension-method wrapper automatically (`SQLIG01` enforces `static`, C# `CS0260` enforces `partial`, and `SQLIG02` forbids manual `this`), and `SQLIA09` ensures outer entity parameters use `p.Column(...)`.
 
 ```csharp
-[SqlQuery]
-public static ISqlQuery<Category> GetCategorySubquery(this SqlBuilder db, Product p, int activeStatus)
+public static partial class QueryHelpers
 {
-    return db
-        .Entity<Category>(out var c)
-        .Query(c, () => db.Append($"""
-            SELECT {c.Name}
-            FROM {c}
-            WHERE {c.Id} = {p.Column(p.CategoryId)} AND {c.IsActive} = {activeStatus}
-            """));
+    [SqlQuery]
+    public static ISqlQuery<Category> GetCategorySubquery(SqlBuilder db, Product p, int activeStatus)
+    {
+        return db
+            .Entity<Category>(out var c)
+            .Query(c, () => db.Append($"""
+                SELECT {c.Name}
+                FROM {c}
+                WHERE {c.Id} = {p.Column(p.CategoryId)} AND {c.IsActive} = {activeStatus}
+                """));
+    }
 }
 ```
 
